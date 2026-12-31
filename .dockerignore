@@ -1,0 +1,13 @@
+# Nothing is copied into the image build unless it is listed here. A forgotten secret, such as .env,
+# therefore stays out. A new top-level folder with app code must be added.
+*
+!app
+!migrations
+!alembic.ini
+!pyproject.toml
+!uv.lock
+
+# Also never from inside those folders
+**/.env*
+**/.DS_Store
+**/__pycache__

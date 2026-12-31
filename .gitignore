@@ -1,0 +1,31 @@
+# Secrets. Only the example without values belongs in git.
+.env
+.env.*
+!.env.example
+
+# Files that tools create.
+.venv/
+__pycache__/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.DS_Store
+
+# Keys and credentials. scripts/check_secrets.py also blocks these.
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+id_rsa
+id_ed25519
+credentials.json
+service-account*.json
+client_secret*.json
+.netrc
+.pgpass
+
+# Exports of the database can hold private data.
+*.dump
+*.sql.gz

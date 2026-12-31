@@ -1,0 +1,10 @@
+#!/bin/sh
+# Runs before every commit. A failure stops the commit.
+set -e
+
+echo "pre-commit: looking for secrets"
+uv run --quiet python -m scripts.check_secrets --staged
+
+echo "pre-commit: checking code rules"
+uv run --quiet ruff check --quiet .
+uv run --quiet ruff format --quiet --check .

@@ -1,0 +1,13 @@
+#!/bin/sh
+# Runs before every push. A failure stops the push.
+set -e
+
+# Must run first: git sends the list of commits on standard input.
+echo "pre-push: looking for secrets in every new commit"
+uv run --quiet python -m scripts.check_secrets --push
+
+echo "pre-push: checking packages for known security problems"
+scripts/audit-packages.sh
+
+echo "pre-push: checking types"
+uv run --quiet mypy

@@ -1,0 +1,64 @@
+[project]
+name = "paytrace-backend"
+version = "0.1.0"
+description = "FastAPI backend for PayTrace"
+requires-python = ">=3.14"
+dependencies = [
+    "alembic>=1.20.1",
+    "argon2-cffi>=25.1.0",
+    "asyncpg>=0.32.0",
+    "fastapi>=0.170.8",
+    "pydantic>=2.14.4",
+    "pydantic-settings>=2.16.4",
+    "sqlalchemy[asyncio]>=2.1.10",
+    "uvicorn>=0.58.0",
+]
+
+# PayTrace is started from its folder and not installed as a package.
+[tool.uv]
+package = false
+
+[tool.mypy]
+strict = true
+plugins = ["pydantic.mypy"]
+files = ["app", "migrations", "scripts", "tests", "tests_image"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py314"
+
+[tool.ruff.lint]
+# Only the preview rules that are named below are switched on.
+preview = true
+explicit-preview-rules = true
+# S finds common security mistakes and ASYNC finds blocking calls.
+# D1 requires a comment on every file, class and function. D417 and DOC require that it describes
+# all parameters, results and errors of the app's functions.
+select = [
+    "E", "F", "I", "UP", "B", "S", "ASYNC", "SIM", "RUF",
+    "D1", "D417", "DOC102", "DOC201", "DOC402", "DOC501", "DOC502",
+]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.per-file-ignores]
+# The name and one sentence are enough for a test, and tests may use assert and made-up passwords.
+"tests/*" = ["S101", "S105", "S106", "DOC"]
+"tests_image/*" = ["S101", "S105", "S106", "DOC"]
+
+# A warning fails the tests, so problems such as an unclosed connection are noticed.
+[tool.pytest.ini_options]
+# tests_image/ needs a built image, so it runs only when it is named: pytest tests_image
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+filterwarnings = ["error"]
+
+[dependency-groups]
+dev = [
+    "httpx>=0.29.0",
+    "mypy>=2.5.0",
+    "pip-audit>=2.10.1",
+    "pytest>=9.2.0",
+    "ruff>=0.17.8",
+]

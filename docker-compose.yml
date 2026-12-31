@@ -1,0 +1,58 @@
+# PostgreSQL for development and tests:
+#   docker compose up -d --wait
+# With "--profile api" it also builds and runs the production image, on http://localhost:8010:
+#   docker compose --profile api up --build
+# DEPLOYMENT.md explains it. This is for trying the image, not for hosting.
+name: paytrace
+
+services:
+  db:
+    image: paytrace-db
+    build:
+      context: docker
+      dockerfile: db.Dockerfile
+    ports:
+      - "127.0.0.1:5434:5432"
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run scripts.make_env first}
+      PAYTRACE_OWNER_PASSWORD: ${PAYTRACE_OWNER_PASSWORD:?Run scripts.make_env first}
+      PAYTRACE_APP_PASSWORD: ${PAYTRACE_APP_PASSWORD:?Run scripts.make_env first}
+    volumes:
+      - db-data:/var/lib/postgresql
+      - ./docker/init-db.sh:/docker-entrypoint-initdb.d/init-db.sh:ro
+    healthcheck:
+      # Asks over TCP, because the server only listens there after init-db.sh has finished.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+      interval: 1s
+      timeout: 3s
+      retries: 60
+
+  # The production image. Stop "python -m app" first, because both use port 8010.
+  api:
+    profiles: [api]
+    build: .
+    image: paytrace-backend
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      # Only this computer can open it.
+      - "127.0.0.1:8010:8010"
+    environment:
+      # Production mode refuses this database, because the connection to it is not encrypted.
+      APP_ENV: development
+      # Inside a container, localhost is the container itself. The database is called db here.
+      DATABASE_URL: postgresql+asyncpg://paytrace_app:${PAYTRACE_APP_PASSWORD}@db:5432/paytrace
+      # No value means: pass it on from .env if it is there. It is optional in development.
+      FRONTEND_PROXY_SECRET:
+    # The server needs none of these rights, so an attacker does not get them either.
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    pids_limit: 200
+
+volumes:
+  db-data:

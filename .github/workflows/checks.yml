@@ -1,0 +1,213 @@
+name: Checks
+
+# Runs on every pull request and every push. Any failed step fails the build.
+# On main, the tested Docker image is then published. DEPLOYMENT.md explains each job.
+on:
+  push:
+  pull_request:
+
+# Every job may only read the code, except "publish", which may also write the image.
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.ref }}
+  # On main every commit finishes, so publishing is never stopped halfway.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  UV_VERSION: "0.13.8"
+
+# Actions and images are pinned to an exact version, because a tag can be moved to other code.
+jobs:
+  security:
+    name: Secrets and packages
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          # The secret scan reads the whole history.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Look for secrets in the whole history
+        run: >
+          docker run --rm -v "$PWD:/repo:ro" -e GIT_CONFIG_COUNT=1
+          -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/repo
+          ghcr.io/gitleaks/gitleaks@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
+          git /repo --redact --no-banner
+      # Our own scanner knows more key formats that matter here, such as Razorpay.
+      - name: Look for secrets with our own rules
+        run: python3 -m scripts.check_secrets
+      - run: pipx install "uv==$UV_VERSION"
+      - name: Look for known problems in packages
+        run: scripts/audit-packages.sh
+
+  code-security:
+    name: Look for unsafe code
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Look for unsafe code
+        run: >
+          docker run --rm -v "$PWD:/src:ro" -w /src -e GIT_CONFIG_COUNT=1
+          -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/src
+          semgrep/semgrep@sha256:2408c330d17e5454690bb878ecbe48161ca20dca131c763128f0dc4b01e27d40
+          semgrep scan --config p/python --config p/security-audit --config p/github-actions
+          --metrics=off --error .
+
+  code:
+    name: Types, lint and tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: pipx install "uv==$UV_VERSION"
+      # Fails if uv.lock does not match pyproject.toml.
+      - run: uv sync --locked
+      - run: uv run mypy
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      # The same database as in development, with new random passwords.
+      - run: uv run python -m scripts.make_env
+      - run: docker compose up -d --wait
+      - run: uv run alembic upgrade head
+      - name: Check that the tables match the code
+        run: uv run alembic check
+      - run: uv run pytest
+      - name: Undo and repeat all migrations on the test copy
+        run: |
+          DATABASE_OWNER_URL="$(grep '^TEST_DATABASE_OWNER_URL=' .env | cut -d= -f2-)"
+          export DATABASE_OWNER_URL
+          uv run alembic downgrade base
+          uv run alembic upgrade head
+          uv run alembic check
+
+  image:
+    name: Build, test and scan the image
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Fail if a Dockerfile exists that this job does not scan
+        run: test "$(git ls-files '*Dockerfile' | sort | xargs)" = ".github/trivy/Dockerfile Dockerfile docker/db.Dockerfile"
+      - run: docker build --tag paytrace-backend .
+      - run: pipx install "uv==$UV_VERSION"
+      - run: uv sync --locked
+      - name: Run the image in production mode with a real database
+        run: uv run pytest tests_image
+      - name: Save the tested images as files
+        run: |
+          docker save --output image.tar paytrace-backend
+          docker save --output "$RUNNER_TEMP/database.tar" paytrace-db-for-image-tests
+      - name: Fail on secrets, and on high and critical problems that have a fix
+        run: scripts/scan-image.sh image.tar
+      - name: Do the same for the development database
+        run: scripts/scan-image.sh "$RUNNER_TEMP/database.tar"
+      - name: Hand the image to the publish job
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: image
+          path: image.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  codeql:
+    name: Scan our own code
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
+        with:
+          languages: python
+          queries: security-extended
+          # Tests contain attacks on purpose. They are never part of the image.
+          config: |
+            paths-ignore:
+              - tests
+              - tests_image
+      - id: scan
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
+        with:
+          # The result is read below, so this job needs no right to write.
+          upload: never
+          upload-database: false
+      - name: Fail on high and critical problems
+        env:
+          REPORT: ${{ steps.scan.outputs.sarif-output }}
+        run: python3 -m scripts.check_sarif "$REPORT"
+
+  gate:
+    # The one check that the rule for main requires. A new job only has to be added to "needs".
+    name: Ready for main
+    # Without always(), a failed job would skip this one, and GitHub counts skipped as passed.
+    if: always()
+    needs: [security, code-security, code, image, codeql]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Fail unless every job succeeded
+        env:
+          JOBS: ${{ toJSON(needs) }}
+        # Failed, cancelled and skipped jobs all count as failed.
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<<"$JOBS"
+          jq -e 'length > 0 and all(.[]; .result == "success")' <<<"$JOBS" >/dev/null
+
+  publish:
+    name: Publish the image
+    # Only for main, and only when every other job has passed. This does not go live:
+    # release.yml does that, after your approval.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [gate]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # This job runs no code from the project or its packages, because it may write.
+    permissions:
+      # GitHub needs this to link the image to the repository.
+      contents: read
+      packages: write
+      # Both are needed to sign the image.
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: image
+      - name: Publish the tested image under this commit and as "main"
+        id: push
+        env:
+          # GitHub makes this token for one run. It stops working when the job ends.
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # An image name may not contain capital letters.
+          name="ghcr.io/${GITHUB_REPOSITORY,,}"
+          docker load --input image.tar
+          echo "$GITHUB_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          for tag in "$GITHUB_SHA" main; do
+            docker tag paytrace-backend "$name:$tag"
+            docker push "$name:$tag"
+          done
+          digest="$(docker buildx imagetools inspect "$name:$GITHUB_SHA" --format '{{.Manifest.Digest}}')"
+          docker logout ghcr.io
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "Published \`$name:$GITHUB_SHA\`. It is not live. Start the Release workflow for that." >> "$GITHUB_STEP_SUMMARY"
+      - name: Sign the image, so a release can prove where it comes from
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with:
+          subject-name: ${{ steps.push.outputs.name }}
+          subject-digest: ${{ steps.push.outputs.digest }}
